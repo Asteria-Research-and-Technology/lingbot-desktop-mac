@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<!-- Copyright 2026 Don Allen III. Licensed under the Apache License, Version 2.0. See LICENSE. -->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Lingbot Studio</title>
+<style>
+  /* ================= Liquid Glass design system ================= */
+  :root {
+    color-scheme: light dark;
+    --bg-base: #eef0f4;
+    --text: #1d1d1f; --secondary: #5d5d63;
+    --accent: #007aff; --accent-hi: #3395ff;
+    --ok: #34c759; --danger: #ff3b30;
+    --glass: rgba(255, 255, 255, .52);
+    --glass-strong: rgba(255, 255, 255, .68);
+    --glass-press: rgba(255, 255, 255, .78);
+    --edge-hi: rgba(255, 255, 255, .85);
+    --ring-a: rgba(255, 255, 255, .85);
+    --ring-b: rgba(255, 255, 255, .18);
+    --hairline: rgba(0, 0, 0, .10);
+    --field: rgba(120, 120, 128, .12);
+    --track: rgba(120, 120, 128, .22);
+    --shadow-card: 0 12px 40px rgba(20, 30, 60, .16), 0 2px 8px rgba(20, 30, 60, .10);
+    --wallpaper:
+      radial-gradient(1100px 700px at 82% -12%, rgba(90, 140, 255, .22), transparent 60%),
+      radial-gradient(900px 650px at -8% 112%, rgba(150, 100, 255, .16), transparent 55%),
+      linear-gradient(180deg, #eef1f7, #e7eaf2);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg-base: #131318;
+      --text: #f5f5f7; --secondary: #a2a2ab;
+      --accent: #0a84ff; --accent-hi: #3d9bff;
+      --glass: rgba(34, 34, 42, .46);
+      --glass-strong: rgba(44, 44, 54, .58);
+      --glass-press: rgba(60, 60, 72, .62);
+      --edge-hi: rgba(255, 255, 255, .22);
+      --ring-a: rgba(255, 255, 255, .38);
+      --ring-b: rgba(255, 255, 255, .06);
+      --hairline: rgba(255, 255, 255, .10);
+      --field: rgba(120, 120, 128, .22);
+      --track: rgba(120, 120, 128, .28);
+      --shadow-card: 0 14px 48px rgba(0, 0, 0, .45), 0 2px 8px rgba(0, 0, 0, .35);
+      --wallpaper:
+        radial-gradient(1100px 700px at 82% -12%, rgba(70, 110, 255, .16), transparent 60%),
+        radial-gradient(900px 650px at -8% 112%, rgba(130, 80, 255, .12), transparent 55%),
+        linear-gradient(180deg, #15161d, #101116);
+    }
+  }
+
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body {
+    background: var(--wallpaper);
+    color: var(--text); overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    -webkit-font-smoothing: antialiased; user-select: none;
+    display: flex; flex-direction: column;
+  }
+  /* Inside the native window an NSVisualEffectView sits behind the page, so the page
+     background goes translucent and the desktop shows through, blurred. */
+  body.native {
+    background:
+      radial-gradient(1100px 700px at 82% -12%, rgba(90, 140, 255, .10), transparent 60%),
+      color-mix(in srgb, var(--bg-base) 42%, transparent);
+  }
+
+  /* ---- glass surfaces: frosted fill, beveled top light, gradient edge ring ---- */
+  .glass, .panel, #dropzone, .toolbar, .viewerhint, .errcard, .toast, #dropveil .inner {
+    position: relative;
+    background: var(--glass);
+    -webkit-backdrop-filter: blur(28px) saturate(170%);
+    backdrop-filter: blur(28px) saturate(170%);
+    box-shadow:
+      inset 0 1px 0 var(--edge-hi),
+      inset 0 -1px 0 rgba(0, 0, 0, .06),
+      var(--shadow-card);
+  }
+  .glass::before, .panel::before, #dropzone::before, .toolbar::before,
+  .viewerhint::before, .errcard::before, .toast::before, #dropveil .inner::before {
+    content: ""; position: absolute; inset: 0; border-radius: inherit;
+    padding: 1px; pointer-events: none;
+    background: linear-gradient(155deg, var(--ring-a), var(--ring-b) 30%,
+                transparent 55%, color-mix(in srgb, var(--ring-a) 45%, transparent) 100%);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
+
+  /* ---- header ---- */
+  header {
+    height: 46px; flex: none; display: flex; align-items: center; padding: 0 18px;
+    gap: 10px; z-index: 5;
+    background: color-mix(in srgb, var(--glass) 55%, transparent);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    backdrop-filter: blur(20px) saturate(160%);
+    border-bottom: 1px solid var(--hairline);
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--edge-hi) 55%, transparent);
+  }
+  header .brand { font-size: 13px; font-weight: 600; letter-spacing: .01em; }
+  body.native header .brand { display: none; }
+  header .spacer { flex: 1; }
+  .statuschip {
+    display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--secondary);
+    padding: 5px 12px; border-radius: 980px; background: var(--field);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, .06);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--secondary); opacity: .5; }
+  .dot.on { background: var(--ok); opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 70%, transparent); }
+  .dot.busy { background: var(--accent); opacity: 1; animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .3; } }
+
+  main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  section { display: none; flex: 1; min-height: 0; }
+  section.active { display: flex; }
+
+  /* ---- buttons: macOS push buttons with glass gloss ---- */
+  .btn {
+    appearance: none; border: 0; border-radius: 980px; cursor: pointer;
+    font: 500 15px/1 -apple-system, BlinkMacSystemFont, sans-serif;
+    padding: 11px 22px; color: #fff; position: relative;
+    background: linear-gradient(180deg, var(--accent-hi), var(--accent));
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .40),
+      inset 0 -1px 0 rgba(0, 0, 0, .12),
+      0 1px 2.5px rgba(0, 40, 120, .35),
+      0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent);
+    transition: filter .15s, transform .05s, box-shadow .15s;
+  }
+  .btn:hover { filter: brightness(1.06); }
+  .btn:active { transform: scale(.98); filter: brightness(.96); }
+  .btn:disabled { opacity: .45; cursor: default; filter: none; }
+  .btn:focus-visible { outline: none; box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent) 35%, transparent); }
+  .btn.secondary {
+    color: var(--accent);
+    background: var(--glass-strong);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+    backdrop-filter: blur(16px) saturate(160%);
+    box-shadow:
+      inset 0 1px 0 var(--edge-hi),
+      inset 0 0 0 1px var(--hairline),
+      0 1px 3px rgba(0, 0, 0, .10);
+  }
+  .btn.secondary:hover { background: var(--glass-press); filter: none; }
+  .btn.subtle {
+    background: transparent; color: var(--secondary); box-shadow: none;
+    font-size: 14px; padding: 9px 14px;
+  }
+  .btn.subtle:hover { color: var(--text); background: var(--field); filter: none; }
+
+  .caption { font-size: 13px; color: var(--secondary); line-height: 1.5; }
+
+  /* ---- toast ---- */
+  .toast {
+    position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%) translateY(20px);
+    color: var(--text); border-radius: 980px; padding: 11px 22px;
+    font-size: 13px; font-weight: 500;
+    opacity: 0; pointer-events: none; transition: all .25s ease; z-index: 50;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* ---- drop veil ---- */
+  #dropveil {
+    position: fixed; inset: 0; z-index: 40; display: none;
+    align-items: center; justify-content: center;
+    background: color-mix(in srgb, var(--bg-base) 45%, transparent);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  }
+  #dropveil.show { display: flex; }
+  #dropveil .inner {
+    border-radius: 26px; padding: 48px 66px; text-align: center; pointer-events: none;
+    background: var(--glass-strong);
+    outline: 2px dashed color-mix(in srgb, var(--accent) 75%, transparent);
+    outline-offset: -14px;
+  }
+  #dropveil .inner h2 { font-size: 22px; font-weight: 600; letter-spacing: -.02em; }
+  #dropveil .inner p { margin-top: 6px; font-size: 14px; color: var(--secondary); }
+
+  /* ---- empty state ---- */
+  #s-empty { align-items: center; justify-content: center; }
+  .dropwrap { width: min(560px, calc(100% - 80px)); text-align: center; }
+  #dropzone {
+    border-radius: 26px; padding: 64px 40px 56px; cursor: pointer;
+    transition: transform .18s ease, box-shadow .18s ease;
+  }
+  #dropzone::after {
+    content: ""; position: absolute; inset: 12px; border-radius: 18px;
+    border: 1.5px dashed color-mix(in srgb, var(--secondary) 45%, transparent);
+    pointer-events: none; transition: border-color .18s;
+  }
+  #dropzone.hover, body.dragging #dropzone {
+    transform: scale(1.012);
+    box-shadow:
+      inset 0 1px 0 var(--edge-hi),
+      0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent),
+      var(--shadow-card);
+  }
+  #dropzone.hover::after, body.dragging #dropzone::after {
+    border-color: var(--accent);
+  }
+  #dropzone svg { opacity: .9; margin-bottom: 22px; position: relative; }
+  #dropzone h1 { font-size: 24px; font-weight: 600; letter-spacing: -.02em; margin-bottom: 8px; }
+  #dropzone .caption { margin-bottom: 26px; }
+  #dropzone .btn { position: relative; }
+
+  /* ---- ready / processing / error: one glass panel ---- */
+  #s-ready, #s-processing, #s-error { align-items: center; justify-content: center; }
+  .panel {
+    width: min(640px, calc(100% - 80px));
+    display: flex; flex-direction: column; gap: 18px;
+    border-radius: 26px; padding: 24px;
+  }
+  .videocard {
+    position: relative; border-radius: 16px; overflow: hidden; background: #000;
+    line-height: 0;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .18),
+      0 6px 24px rgba(0, 0, 0, .35);
+  }
+  .videocard video { width: 100%; max-height: 44vh; object-fit: contain; display: block; }
+  .videocard .shade { position: absolute; inset: 0; background: rgba(0, 0, 0, .28); }
+  .filemeta { display: flex; align-items: baseline; gap: 10px; }
+  .filemeta .name { font-size: 16px; font-weight: 600; letter-spacing: -.01em;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .estimate { font-size: 14px; color: var(--secondary); }
+  .estimate b { color: var(--text); font-weight: 600; }
+  .actions { display: flex; align-items: center; gap: 12px; }
+  .warn { color: #c78a04; font-size: 13px; }
+
+  /* ---- options rows: macOS form controls ---- */
+  details.options { border-top: 1px solid var(--hairline); padding-top: 12px; }
+  details.options summary {
+    list-style: none; cursor: pointer; font-size: 13px; color: var(--secondary); font-weight: 500;
+  }
+  details.options summary::-webkit-details-marker { display: none; }
+  details.options summary::after { content: "›"; display: inline-block; margin-left: 6px; transition: transform .15s; }
+  details.options[open] summary::after { transform: rotate(90deg); }
+  .optrow { display: flex; align-items: center; justify-content: space-between; padding: 12px 2px 0; gap: 18px; }
+  .optrow label { font-size: 14px; }
+  .optrow .caption { margin-top: 2px; }
+  .optrow input[type=number] {
+    width: 68px; color: var(--text); text-align: center; font-size: 14px;
+    background: var(--field); border: 0; border-radius: 8px; padding: 7px 8px;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, .10), inset 0 0 0 1px var(--hairline);
+    transition: box-shadow .15s;
+  }
+  .optrow input[type=number]:focus {
+    outline: none;
+    box-shadow: inset 0 0 0 1px var(--accent),
+                0 0 0 3.5px color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+
+  /* macOS toggle */
+  .switch { position: relative; width: 40px; height: 24px; flex: none; }
+  .switch input { opacity: 0; width: 100%; height: 100%; position: absolute; margin: 0; cursor: pointer; z-index: 2; }
+  .switch .track {
+    position: absolute; inset: 0; border-radius: 980px;
+    background: var(--track);
+    box-shadow: inset 0 1px 2.5px rgba(0, 0, 0, .16), inset 0 0 0 .5px rgba(0, 0, 0, .04);
+    transition: background .22s;
+  }
+  .switch .track::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 20px; height: 20px;
+    border-radius: 50%; background: #fff;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, .22), 0 0 0 .5px rgba(0, 0, 0, .06);
+    transition: transform .22s cubic-bezier(.3, .9, .4, 1.1);
+  }
+  .switch input:checked + .track {
+    background: var(--ok);
+    box-shadow: inset 0 1px 2.5px rgba(0, 0, 0, .10);
+  }
+  .switch input:checked + .track::after { transform: translateX(16px); }
+  .switch input:focus-visible + .track {
+    box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+
+  /* ---- progress ---- */
+  .prog { display: flex; flex-direction: column; gap: 10px; }
+  .prog .stage { font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
+  .bar {
+    height: 6px; border-radius: 3px; background: var(--track); overflow: hidden;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, .12);
+  }
+  .bar .fill {
+    height: 100%; width: 0%; border-radius: 3px; position: relative;
+    background: linear-gradient(180deg, var(--accent-hi), var(--accent));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35);
+    transition: width .6s ease;
+  }
+  .bar .fill::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .45), transparent);
+    animation: shimmer 1.6s linear infinite;
+  }
+  @keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+  .prog .row { display: flex; justify-content: space-between; font-size: 13px; color: var(--secondary); }
+
+  /* ---- console log ---- */
+  details.logbox { margin-top: 2px; }
+  details.logbox summary { list-style: none; cursor: pointer; font-size: 12px; color: var(--secondary); }
+  details.logbox summary::-webkit-details-marker { display: none; }
+  #log, #log2 {
+    margin-top: 8px; height: 140px; overflow: auto; padding: 9px 12px;
+    background: rgba(14, 16, 22, .78); color: #c6d0dd;
+    border-radius: 12px;
+    box-shadow: inset 0 1px 3px rgba(0, 0, 0, .45), inset 0 0 0 1px rgba(255, 255, 255, .05);
+    font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+    user-select: text; white-space: pre-wrap;
+  }
+  #log::-webkit-scrollbar, #log2::-webkit-scrollbar { width: 8px; }
+  #log::-webkit-scrollbar-thumb, #log2::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, .16); border-radius: 4px;
+  }
+
+  /* ---- done state: floating glass toolbar over the viewer ---- */
+  #s-done { flex-direction: column; padding: 12px 14px 12px; gap: 10px; }
+  .toolbar {
+    flex: none; display: flex; align-items: center; gap: 10px;
+    padding: 10px 14px; border-radius: 18px;
+  }
+  .toolbar .title { font-size: 15px; font-weight: 600; letter-spacing: -.01em; margin-right: 6px; }
+  .toolbar .spacer { flex: 1; }
+  .btn-ico { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor;
+    stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .btn.xl {
+    display: flex; align-items: center; gap: 10px;
+    font-size: 16px; font-weight: 600; padding: 14px 30px; border-radius: 14px;
+  }
+  .btn.xl .btn-ico { width: 20px; height: 20px; }
+  #new { display: flex; align-items: center; gap: 6px; }
+  #tb-meta { align-self: center; margin-left: 4px; }
+  #viser {
+    flex: 1; width: 100%; border: 0; background: #000;
+    border-radius: 18px;
+    box-shadow: inset 0 0 0 1px var(--hairline), 0 10px 36px rgba(0, 0, 0, .30);
+  }
+  .viewerhint {
+    flex: none; padding: 8px 16px; font-size: 12px; color: var(--secondary);
+    border-radius: 12px;
+  }
+
+  /* ---- error ---- */
+  .errcard { border-radius: 20px; padding: 26px 28px; }
+  .errcard h2 { font-size: 18px; margin-bottom: 6px; }
+
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">Lingbot Studio</span>
+  <span class="spacer"></span>
+  <span class="statuschip"><span id="hdot" class="dot"></span><span id="htext">Ready</span></span>
+</header>
+
+<main>
+  <!-- 1 · EMPTY -->
+  <section id="s-empty" class="active">
+    <div class="dropwrap">
+      <div id="dropzone">
+        <svg width="72" height="72" viewBox="0 0 72 72" fill="none">
+          <g stroke="currentColor" stroke-opacity=".8" stroke-width="1.4" stroke-linejoin="round">
+            <path d="M36 10 62 24v24L36 62 10 48V24L36 10Z"/>
+            <path d="M10 24l26 14 26-14M36 38v24"/>
+          </g>
+          <g fill="var(--accent)">
+            <circle cx="36" cy="10" r="2.6"/><circle cx="62" cy="24" r="2.6"/><circle cx="10" cy="24" r="2.6"/>
+            <circle cx="36" cy="38" r="2.6"/><circle cx="62" cy="48" r="2.6"/><circle cx="10" cy="48" r="2.6"/>
+            <circle cx="36" cy="62" r="2.6"/>
+          </g>
+        </svg>
+        <h1>Drop a video to begin</h1>
+        <p class="caption">Your clip becomes an explorable 3D scene, then exports as a
+          Gaussian splat.<br>Everything stays on this Mac.</p>
+        <button class="btn secondary" id="choose">Choose Video…</button>
+      </div>
+    </div>
+    <input id="file" type="file" accept="video/*,.mov,.mp4,.m4v" hidden />
+  </section>
+
+  <!-- 2 · READY -->
+  <section id="s-ready">
+    <div class="panel">
+      <div class="videocard"><video id="pv-ready" playsinline muted loop autoplay></video></div>
+      <div class="filemeta"><span class="name" id="r-name"></span><span class="caption" id="r-dur"></span></div>
+      <div class="estimate" id="r-est"></div>
+      <div class="warn" id="r-warn" style="display:none"></div>
+      <div class="actions">
+        <button class="btn" id="run">Create 3D Scene</button>
+        <button class="btn subtle" id="clear">Choose a different video</button>
+      </div>
+      <details class="options">
+        <summary>Options</summary>
+        <div class="optrow">
+          <div><label for="fps">Sampling rate</label>
+            <div class="caption">Frames per second read from the clip. Blank = automatic.</div></div>
+          <input id="fps" type="number" min="1" max="10" placeholder="auto" />
+        </div>
+        <div class="optrow">
+          <div><label>Sky masking</label>
+            <div class="caption">Best effort. Downloads a model on first use.</div></div>
+          <span class="switch"><input id="sky" type="checkbox"><span class="track"></span></span>
+        </div>
+        <div class="optrow">
+          <div><label>Rotate 90° clockwise</label>
+            <div class="caption">Only if the footage previews sideways.</div></div>
+          <span class="switch"><input id="rot" type="checkbox"><span class="track"></span></span>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <!-- 3 · PROCESSING -->
+  <section id="s-processing">
+    <div class="panel">
+      <div class="videocard"><video id="pv-proc" playsinline muted loop autoplay></video><div class="shade"></div></div>
+      <div class="prog">
+        <div class="stage" id="p-stage">Preparing…</div>
+        <div class="bar"><div class="fill" id="p-fill"></div></div>
+        <div class="row"><span id="p-eta"></span><span id="p-elapsed"></span></div>
+      </div>
+      <div class="actions">
+        <button class="btn subtle" id="cancel">Cancel</button>
+      </div>
+      <details class="logbox" id="logbox-proc"><summary>Details</summary><div id="log"></div></details>
+    </div>
+  </section>
+
+  <!-- 4 · DONE -->
+  <section id="s-done">
+    <div class="toolbar">
+      <button class="btn subtle" id="new">
+        <svg viewBox="0 0 24 24" class="btn-ico"><path d="M14 6l-6 6 6 6"/></svg>
+        New Video</button>
+      <span class="caption" id="tb-meta"></span>
+      <span class="spacer"></span>
+      <button class="btn xl" id="export-ply" disabled>
+        <svg viewBox="0 0 24 24" class="btn-ico"><path d="M12 3v11m0 0l-4-4m4 4l4-4M4 17v3h16v-3"/></svg>
+        Export .PLY</button>
+    </div>
+    <iframe id="viser" title="3D viewer"></iframe>
+  </section>
+
+  <!-- 5 · ERROR -->
+  <section id="s-error">
+    <div class="panel">
+      <div class="errcard">
+        <h2>Something went wrong</h2>
+        <p class="caption" id="e-msg">The reconstruction did not finish.</p>
+      </div>
+      <div class="actions">
+        <button class="btn" id="retry">Try Again</button>
+        <button class="btn subtle" id="e-new">Choose a different video</button>
+      </div>
+      <details class="logbox" open><summary>Details</summary><div id="log2"></div></details>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<div id="dropveil">
+  <div class="inner">
+    <h2 id="veil-title">Drop your video</h2>
+    <p id="veil-sub">It stays on this Mac</p>
+  </div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const SECS_PER_FRAME = 2.4, OVERHEAD = 45;
+let file = null, meta = { name: "", duration: 0 };
+let objUrl = null, phase = "empty", weStarted = false;
+let dismissedScene = false;   // user left a finished scene; do not auto-return to it
+let logOffset = 0, viserUrl = "http://localhost:8080";
+
+document.addEventListener("pywebviewready", () => document.body.classList.add("native"));
+
+// ── helpers ─────────────────────────────────────────────────
+function setPhase(p) {
+  phase = p;
+  for (const s of document.querySelectorAll("section")) s.classList.remove("active");
+  $("#s-" + p).classList.add("active");
+  const dot = $("#hdot"), txt = $("#htext");
+  if (p === "processing") { dot.className = "dot busy"; txt.textContent = "Working"; }
+  else if (p === "done") { dot.className = "dot on"; txt.textContent = "Scene ready"; }
+  else { dot.className = "dot"; txt.textContent = "Ready"; }
+}
+function toast(msg, bad) {
+  const t = $("#toast"); t.textContent = msg;
+  t.style.borderColor = bad ? "var(--danger)" : "var(--hairline)";
+  t.classList.add("show"); clearTimeout(t._h);
+  t._h = setTimeout(() => t.classList.remove("show"), 2600);
+}
+function fmtClock(s) {
+  s = Math.max(0, Math.round(s));
+  return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `0:${String(s).padStart(2, "0")}`;
+}
+function fmtAbout(s) {
+  if (s < 75) return "about a minute";
+  if (s < 3600) return `about ${Math.round(s / 60)} minutes`;
+  return `about ${(s / 3600).toFixed(1)} hours`;
+}
+function autoFps(dur) { return Math.min(10, Math.max(1, Math.round(110 / Math.max(dur, 1)))); }
+function plan() {
+  const ov = parseInt($("#fps").value, 10);
+  const fps = (ov >= 1 && ov <= 10) ? ov : autoFps(meta.duration);
+  const frames = Math.round(meta.duration * fps);
+  return { fps, frames, est: frames * SECS_PER_FRAME + OVERHEAD };
+}
+
+// ── file intake ─────────────────────────────────────────────
+function isVideo(f) {
+  return (f.type && f.type.startsWith("video")) || /\.(mov|mp4|m4v|avi|mkv)$/i.test(f.name || "");
+}
+function onFile(f) {
+  if (!isVideo(f)) { toast("That does not look like a video file", true); return; }
+  if (phase === "processing") { toast("Cancel the current run first", true); return; }
+  file = f;
+  if (objUrl) URL.revokeObjectURL(objUrl);
+  objUrl = URL.createObjectURL(f);
+  const v = $("#pv-ready");
+  v.src = objUrl;
+  v.onloadedmetadata = () => {
+    meta = { name: f.name, duration: v.duration || 0 };
+    renderReady();
+    setPhase("ready");
+  };
+  v.onerror = () => { toast("Could not read this video", true); };
+}
+function renderReady() {
+  const { fps, frames, est } = plan();
+  $("#r-name").textContent = meta.name;
+  $("#r-dur").textContent = `${fmtClock(meta.duration)} · ${(file.size / 1e6).toFixed(0)} MB`;
+  $("#r-est").innerHTML = `Estimated time: <b>${fmtAbout(est)}</b> · ${frames} frames at ${fps} fps`;
+  const w = $("#r-warn");
+  if (est > 480) { w.style.display = "block"; w.textContent = "Long clip. Consider trimming it, or lower the sampling rate in Options."; }
+  else w.style.display = "none";
+}
+$("#fps").addEventListener("input", () => { if (file) renderReady(); });
+
+$("#choose").addEventListener("click", e => { e.stopPropagation(); $("#file").click(); });
+$("#dropzone").addEventListener("click", () => $("#file").click());
+$("#file").addEventListener("change", () => { if ($("#file").files[0]) onFile($("#file").files[0]); });
+
+// Full-window drag handling. A fixed veil appears above everything (including the
+// viewer iframe, which would otherwise swallow drag events) so a drop always lands.
+let dragDepth = 0;
+const VEIL_TEXT = {
+  empty: ["Drop your video", "It stays on this Mac"],
+  ready: ["Drop to replace this video", "The current clip will be swapped out"],
+  done: ["Drop to start a new scene", "The current scene was already auto-saved"],
+  error: ["Drop to try another video", "It stays on this Mac"],
+  processing: ["A scene is being built", "Cancel it before starting another"],
+};
+function showVeil() {
+  const [t, s] = VEIL_TEXT[phase] || VEIL_TEXT.empty;
+  $("#veil-title").textContent = t;
+  $("#veil-sub").textContent = s;
+  $("#dropveil").classList.add("show");
+  $("#dropzone").classList.add("hover");
+}
+function hideVeil() {
+  dragDepth = 0;
+  $("#dropveil").classList.remove("show");
+  $("#dropzone").classList.remove("hover");
+}
+window.addEventListener("dragenter", e => {
+  e.preventDefault();
+  if (dragDepth === 0) showVeil();
+  dragDepth++;
+});
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("dragleave", e => {
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) hideVeil();
+});
+window.addEventListener("drop", e => {
+  e.preventDefault();
+  hideVeil();
+  if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]);
+});
+window.addEventListener("beforeunload", () => { if (objUrl) URL.revokeObjectURL(objUrl); });
+
+// ── run ─────────────────────────────────────────────────────
+$("#run").addEventListener("click", async () => {
+  if (!file) return;
+  const { fps } = plan();
+  const fd = new FormData();
+  fd.append("video", file);
+  fd.append("fps", String(fps));
+  fd.append("mask_sky", $("#sky").checked);
+  fd.append("keyframe_interval", "");
+  fd.append("rotate_cw90", $("#rot").checked);
+  fd.append("camera_num_iterations", "1");
+  $("#run").disabled = true;
+  try {
+    const r = await (await fetch("/run", { method: "POST", body: fd })).json();
+    if (!r.ok) { toast(r.error || "Could not start", true); $("#run").disabled = false; return; }
+    weStarted = true; dismissedScene = false; logOffset = 0; $("#log").textContent = "";
+    $("#pv-proc").src = objUrl;
+    $("#p-fill").style.width = "0%";
+    $("#p-stage").textContent = "Preparing…";
+    $("#p-eta").textContent = `Estimated: ${fmtAbout(plan().est)}`;
+    setPhase("processing");
+  } catch (e) { toast("Could not reach the engine", true); }
+  $("#run").disabled = false;
+});
+$("#clear").addEventListener("click", () => { file = null; dismissedScene = true; setPhase("empty"); });
+$("#cancel").addEventListener("click", async () => {
+  await fetch("/stop", { method: "POST" });
+  weStarted = false;
+  setPhase(file ? "ready" : "empty");
+});
+$("#retry").addEventListener("click", () => setPhase(file ? "ready" : "empty"));
+$("#e-new").addEventListener("click", () => { file = null; dismissedScene = true; setPhase("empty"); });
+$("#new").addEventListener("click", async () => {
+  await fetch("/stop", { method: "POST" });   // also resets the server's scene state
+  $("#viser").src = "about:blank";
+  file = null; weStarted = false; dismissedScene = true;
+  setPhase("empty");
+});
+
+// ── status polling drives the state machine ─────────────────
+const STAGE_LABELS = {
+  extract: "Reading frames", load: "Preparing images", prepare: "Loading model",
+  reconstruct: "Reconstructing in 3D", finalize: "Finishing up", ready: "Scene ready",
+};
+async function poll() {
+  let s;
+  try { s = await (await fetch("/status")).json(); } catch (e) { return; }
+  viserUrl = s.viser_url || viserUrl;
+  const pr = s.progress || {};
+  const sceneReady = pr.stage === "ready";
+
+  if (sceneReady && (phase === "processing" || (phase === "empty" && !dismissedScene))) {
+    $("#viser").src = viserUrl;
+    setPhase("done");
+  } else if (s.running && !sceneReady) {
+    // Adopt an in-flight run (page reload, or run started elsewhere) from idle.
+    if (phase !== "processing" && (weStarted || phase === "empty")) setPhase("processing");
+    if (phase === "processing") {
+      let label = STAGE_LABELS[pr.stage] || "Working";
+      if (pr.stage === "reconstruct" && pr.total > 0) label += ` · ${pr.current} of ${pr.total}`;
+      $("#p-stage").textContent = label;
+      $("#p-fill").style.width = (pr.percent || 0) + "%";
+      $("#p-eta").textContent = pr.eta_seconds != null ? `${fmtAbout(pr.eta_seconds)} left` : "";
+      $("#p-elapsed").textContent = s.elapsed ? `Elapsed ${fmtClock(s.elapsed)}` : "";
+    }
+  } else if (!s.running && phase === "processing") {
+    weStarted = false;
+    $("#e-msg").textContent = `The engine stopped unexpectedly (code ${s.returncode}).`;
+    await pullLog("#log2", true);
+    setPhase("error");
+  }
+
+  const haveSplat = s.exports && s.exports.splat;
+  $("#export-ply").disabled = !haveSplat;
+  if (s.video) $("#tb-meta").textContent = s.video;
+
+  if (phase === "processing" && $("#logbox-proc").open) pullLog("#log");
+}
+setInterval(poll, 1500); poll();
+
+async function pullLog(sel, full) {
+  try {
+    const r = await (await fetch("/logs?offset=" + (full ? 0 : logOffset))).json();
+    if (!full) logOffset = r.next_offset;
+    const el = $(sel);
+    (r.lines || []).forEach(l => { el.textContent += l + "\n"; });
+    el.scrollTop = el.scrollHeight;
+  } catch (e) {}
+}
+
+// ── saving ──────────────────────────────────────────────────
+// One-click export: the .ply goes straight to Downloads and gets revealed in Finder.
+$("#export-ply").addEventListener("click", async () => {
+  try {
+    const r = await (await fetch("/save_export?kind=splat", { method: "POST" })).json();
+    if (!r.ok) { toast(r.error || "Export failed", true); return; }
+    toast("Saved to Downloads");
+    const fd = new FormData();
+    fd.append("path", r.path);
+    fetch("/reveal_path", { method: "POST", body: fd });
+  } catch (e) { toast("Export failed", true); }
+});
+
+// dev hooks for automated UI verification (harmless in normal use)
+window._debug = {
+  setPhase,
+  showReady(duration, name) {
+    meta = { name: name || "sample.mov", duration: duration || 48 };
+    file = { name: meta.name, size: 7.1e7 };
+    $("#r-name").textContent = meta.name;
+    $("#r-dur").textContent = `${fmtClock(meta.duration)} · 71 MB`;
+    const { fps, frames, est } = plan();
+    $("#r-est").innerHTML = `Estimated time: <b>${fmtAbout(est)}</b> · ${frames} frames at ${fps} fps`;
+    setPhase("ready");
+  },
+  showProcessing(pct, stage) {
+    $("#p-stage").textContent = stage || "Reconstructing in 3D · 8 of 17";
+    $("#p-fill").style.width = (pct || 47) + "%";
+    $("#p-eta").textContent = "about 2 minutes left";
+    $("#p-elapsed").textContent = "Elapsed 1:25";
+    setPhase("processing");
+  },
+};
+</script>
+</body>
+</html>

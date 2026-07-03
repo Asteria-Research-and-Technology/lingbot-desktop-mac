@@ -1,0 +1,72 @@
+Lingbot-Desktop (Mac)
+Copyright 2026 Don Allen III
+
+Developed with Asteria Research and Technology (A.R.T.).
+
+This product includes and builds upon software developed by third parties.
+Portions of this product are licensed under the Apache License, Version 2.0;
+see the LICENSE file for the full text.
+
+================================================================================
+Lingbot-Map (the reconstruction model this project wraps)
+================================================================================
+This project is a derivative work. It provides a Mac-native front end, a custom
+3D viewer, and an installer for Lingbot-Map, the streaming 3D reconstruction
+model by the Robbyant Team.
+
+    Lingbot-Map by the Robbyant Team
+    https://github.com/Robbyant/lingbot-map
+    Licensed under the Apache License, Version 2.0.
+
+    Paper: "Geometric Context Transformer for Streaming 3D Reconstruction,"
+    Chen et al., arXiv:2604.14141.
+
+The Lingbot-Map source is NOT redistributed in this repository. The installer
+(install.sh) clones it at pinned commit
+7ae07810ddac6f449f856ca0f6260ab3e1dcaa84 and applies the modifications in the
+patch/ directory.
+
+Per Section 4(b) of the Apache License 2.0, the following files carry
+modifications made by Don Allen III relative to that upstream commit
+(see patch/lingbot-map-mps-and-viewer.patch):
+
+    demo.py
+    lingbot_map/layers/rope.py
+    lingbot_map/vis/point_cloud_viewer.py
+
+The following file is new, authored by Don Allen III, and installed into the
+upstream package tree at setup time (see patch/presentation.py):
+
+    lingbot_map/vis/presentation.py
+
+================================================================================
+Upstream projects credited by Lingbot-Map
+================================================================================
+Lingbot-Map acknowledges the projects below. They are credited here for
+completeness. Their licenses differ and are the responsibility of their
+respective authors. Licenses were verified on 2026-07-03:
+
+    VGGT (Visual Geometry Grounded Transformer)
+    https://github.com/facebookresearch/vggt
+    Released under a custom, NON-COMMERCIAL research license (NOT Apache 2.0).
+    A separate commercial checkpoint exists under its own restricted terms.
+
+    DINOv2
+    https://github.com/facebookresearch/dinov2
+    Core code and model weights: Apache License, Version 2.0.
+    (Some specialized biology variants carry non-commercial licenses; not used here.)
+
+    FlashInfer
+    https://github.com/flashinfer-ai/flashinfer
+    Licensed under the Apache License, Version 2.0.
+    Not installed or used by this Mac build (CUDA-only path; SDPA is used instead).
+
+================================================================================
+Model weights
+================================================================================
+The reconstruction checkpoint (lingbot-map-long.pt, ~4.63 GB) is downloaded
+separately from Hugging Face (robbyant/lingbot-map) by the installer and is NOT
+part of this repository. It carries its own license terms, which may be more
+restrictive than this project's Apache-2.0 code. The checkpoint's model lineage
+includes components related to the projects above (notably VGGT, which is
+non-commercial). Review the checkpoint's own license on Hugging Face before use.

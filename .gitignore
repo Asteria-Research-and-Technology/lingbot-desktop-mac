@@ -1,0 +1,44 @@
+# ── Python ───────────────────────────────────────────────────────────────────
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ── Cloned upstream (recreated by install.sh: clone at pinned commit + patch/) ─
+/app/
+
+# ── Model weights (~4.6 GB, downloaded by install.sh from Hugging Face) ───────
+/checkpoints/
+
+# ── User data & run outputs (never publish) ──────────────────────────────────
+/uploads/
+/results/
+/logs/
+/test_footage/
+
+# ── Personal media / working outputs (never publish) ─────────────────────────
+/export.glb
+/output_pointcloud*.mp4
+/screenshot.png
+*.mp4
+*.mov
+*.glb
+*.ply
+
+# ── Secrets ──────────────────────────────────────────────────────────────────
+.env
+.env.*
+*.pem
+*.key
+*.p12
+secrets.*
+credentials.*
+
+# ── Local working log (kept out of the public repo; see STEP 5 in REPORT.md) ──
+/REPORT.md
+
+# ── Editor / OS / local tooling ──────────────────────────────────────────────
+.DS_Store
+.claude/

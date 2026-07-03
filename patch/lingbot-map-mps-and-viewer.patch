@@ -1,0 +1,1420 @@
+diff --git a/demo.py b/demo.py
+index ac6e51c..a456129 100644
+--- a/demo.py
++++ b/demo.py
+@@ -19,6 +19,7 @@ Usage:
+ """
+ 
+ import argparse
++import contextlib
+ import glob
+ import os
+ import sys
+@@ -151,7 +152,10 @@ def load_model(args, device):
+ 
+     if args.model_path:
+         print(f"Loading checkpoint: {args.model_path}")
+-        ckpt = torch.load(args.model_path, map_location=device, weights_only=False)
++        # Load to CPU first, then `model.to(device)` moves the assembled model. This is
++        # the robust path on MPS (avoids mapping storages onto MPS during unpickling)
++        # and is behaviorally equivalent on CUDA.
++        ckpt = torch.load(args.model_path, map_location="cpu", weights_only=False)
+         state_dict = ckpt.get("model", ckpt)
+         missing, unexpected = model.load_state_dict(state_dict, strict=False)
+         if missing:
+@@ -291,15 +295,23 @@ def postprocess(predictions, images):
+     predictions.pop("pose_enc_list", None)
+     predictions.pop("images", None)
+ 
++    # Drain the postprocess-math command buffer before any device->host copies.
++    if torch.cuda.is_available():
++        torch.cuda.synchronize()
++    elif torch.backends.mps.is_available():
++        torch.mps.synchronize()
++
+     print("Moving results to CPU...")
+     for k in list(predictions.keys()):
+         if isinstance(predictions[k], torch.Tensor):
+-            predictions[k] = _squeeze_single_batch(
+-                k, predictions[k].to("cpu", non_blocking=True)
+-            )
+-    images_cpu = images.to("cpu", non_blocking=True)
++            # Blocking copy: non_blocking device->host is unreliable on MPS and the
++            # original code only awaited it via a CUDA-only synchronize.
++            predictions[k] = _squeeze_single_batch(k, predictions[k].to("cpu"))
++    images_cpu = images.to("cpu")
+     if torch.cuda.is_available():
+         torch.cuda.synchronize()
++    elif torch.backends.mps.is_available():
++        torch.mps.synchronize()
+ 
+     return predictions, images_cpu
+ 
+@@ -335,6 +347,46 @@ def prepare_for_visualization(predictions, images=None):
+     return vis_predictions
+ 
+ 
++# =============================================================================
++# Device / autocast helpers (Apple Silicon MPS + CPU support)
++# =============================================================================
++
++def select_device():
++    """Pick the best available device: CUDA > MPS (Apple Silicon) > CPU."""
++    if torch.cuda.is_available():
++        return torch.device("cuda")
++    if torch.backends.mps.is_available():
++        return torch.device("mps")
++    return torch.device("cpu")
++
++
++def inference_autocast(device, dtype):
++    """Device-appropriate autocast context.
++
++    On CUDA, keep the original mixed-precision autocast. On MPS/CPU we run in fp32
++    (MPS bf16 support is incomplete) and use a nullcontext instead of a 'cuda'
++    autocast, since the latter merely gets silently disabled by torch and spams a
++    ``UserWarning: CUDA is not available ... Disabling autocast`` on every call.
++    """
++    if device.type == "cuda":
++        return torch.amp.autocast("cuda", dtype=dtype)
++    return contextlib.nullcontext()
++
++
++def sync_device(device):
++    """Drain the active accelerator's command queue.
++
++    On MPS this is load-bearing: letting a very large command buffer accumulate
++    across inference and then flushing it all at once (e.g. at the first device->host
++    copy) intermittently trips a native Metal SIGTRAP. Draining at stage boundaries
++    keeps each buffer small and the pipeline stable.
++    """
++    if device.type == "cuda":
++        torch.cuda.synchronize()
++    elif device.type == "mps":
++        torch.mps.synchronize()
++
++
+ # =============================================================================
+ # Main
+ # =============================================================================
+@@ -403,10 +455,14 @@ def main():
+ 
+     # Visualization
+     parser.add_argument("--port", type=int, default=8080)
+-    parser.add_argument("--conf_threshold", type=float, default=1.5)
++    parser.add_argument("--conf_threshold", type=float, default=5.0)
+     parser.add_argument("--downsample_factor", type=int, default=10)
+     parser.add_argument("--point_size", type=float, default=0.00001)
+     parser.add_argument("--mask_sky", action="store_true", help="Apply sky segmentation to filter out sky points")
++    parser.add_argument("--auto_export", action="store_true",
++                        help="After reconstruction, automatically write results/<stem>.ply "
++                             "(colored point cloud) and results/<stem>_splat.ply (Gaussian "
++                             "splat) before starting the viewer.")
+     parser.add_argument("--sky_mask_dir", type=str, default=None,
+                         help="Directory for cached sky masks (default: <image_folder>_sky_masks/)")
+     parser.add_argument("--sky_mask_visualization_dir", type=str, default=None,
+@@ -418,7 +474,8 @@ def main():
+     assert args.image_folder or args.video_path, \
+         "Provide --image_folder or --video_path"
+ 
+-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
++    device = select_device()
++    print(f"Using device: {device}")
+ 
+     # ── Load images & model ──────────────────────────────────────────────────
+     t0 = time.time()
+@@ -499,6 +556,13 @@ def main():
+             )
+ 
+     # ── Optional: torch.compile + CUDA-graph warmup (streaming only) ────────
++    if args.compile and not torch.cuda.is_available():
++        print(
++            "--compile requested but no CUDA device is available; skipping compile. "
++            "The compile path relies on CUDA-graph capture (cudagraph_trees), which "
++            "does not exist on MPS/CPU. Running eager instead."
++        )
++        args.compile = False
+     if args.compile:
+         if args.mode != "streaming":
+             print(
+@@ -542,7 +606,7 @@ def main():
+ 
+     output_device = torch.device("cpu") if args.offload_to_cpu else None
+ 
+-    with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype):
++    with torch.no_grad(), inference_autocast(device, dtype):
+         if args.mode == "streaming":
+             predictions = model.inference_streaming(
+                 images,
+@@ -561,6 +625,9 @@ def main():
+                 output_device=output_device
+             )
+ 
++    # Drain the (large) inference command buffer at a clean boundary before any
++    # postprocess / device->host work. On MPS this prevents an intermittent SIGTRAP.
++    sync_device(device)
+     print(f"Inference done in {time.time() - t0:.1f}s")
+     if torch.cuda.is_available():
+         print(
+@@ -594,6 +661,19 @@ def main():
+             sky_mask_dir=args.sky_mask_dir,
+             sky_mask_visualization_dir=args.sky_mask_visualization_dir,
+         )
++        if args.auto_export:
++            # Deterministic export artifacts for the desktop app: write both files
++            # before the (blocking) viewer starts, so "Save" is instant afterwards.
++            try:
++                src = args.video_path or (args.image_folder or "scene")
++                stem = os.path.splitext(os.path.basename(str(src).rstrip("/")))[0] or "scene"
++                os.makedirs("results", exist_ok=True)
++                viewer.ply_output_path.value = os.path.join("results", f"{stem}.ply")
++                print("Auto-exporting point cloud + splat...")
++                viewer._export_ply(as_splat=False)
++                viewer._export_ply(as_splat=True)
++            except Exception as e:
++                print(f"Auto-export failed (viewer still available): {e!r}")
+         print(f"3D viewer at http://localhost:{args.port}")
+         viewer.run()
+     except ImportError:
+diff --git a/lingbot_map/layers/rope.py b/lingbot_map/layers/rope.py
+index 3d7abde..75a65e3 100644
+--- a/lingbot_map/layers/rope.py
++++ b/lingbot_map/layers/rope.py
+@@ -362,6 +362,13 @@ class WanRotaryPosEmbed(nn.Module):
+         """
+ 
+         # 步骤1：将预计算的频率移到目标设备，并分割成三个维度
++        # MPS (and CPU-only builds) cannot hold float64/complex128. The precomputed
++        # frequency table is complex128; downcast it to complex64 on non-CUDA devices
++        # (MPS fully supports complex64 through the split/cat/real/imag ops below).
++        # CUDA keeps the original complex128 precision. Idempotent: after the first
++        # forward the table is already complex64, so this is a no-op thereafter.
++        if device.type != "cuda" and self.freqs.dtype == torch.complex128:
++            self.freqs = self.freqs.to(torch.complex64)
+         self.freqs = self.freqs.to(device)
+         # 获取实际的维度分配
+         if hasattr(self, 'fhw_dim') and self.fhw_dim is not None:
+diff --git a/lingbot_map/vis/point_cloud_viewer.py b/lingbot_map/vis/point_cloud_viewer.py
+index a1d698c..7029464 100644
+--- a/lingbot_map/vis/point_cloud_viewer.py
++++ b/lingbot_map/vis/point_cloud_viewer.py
+@@ -115,11 +115,49 @@ class PointCloudViewer:
+         else:
+             self.original_images = []
+ 
++        # Snap the scene upright before presenting it (Mac wrapper presentation layer).
++        # One rigid rotation is applied to points AND cameras; cached per scene.
++        self._orientation_R = np.eye(3)
++        self._orientation_center = np.zeros(3)
++        self._orientation_info = {}
++        self._orientation_cache = None
++        if image_folder:
++            stem = os.path.basename(os.path.normpath(str(image_folder)))
++            self._orientation_cache = os.path.join("results", f"{stem}_orientation.json")
++        try:
++            if pc_list and cam_dict is not None:
++                from lingbot_map.vis import presentation
++                (self._orientation_R, self._orientation_center,
++                 self._orientation_info) = presentation.orient_scene(
++                    pc_list, cam_dict, self._orientation_cache)
++                print(f"[presentation] scene upright "
++                      f"(source={self._orientation_info.get('source', 'estimated')})")
++        except Exception as e:
++            print(f"[presentation] upright alignment skipped: {e!r}")
++
+         self.pcs, self.all_steps = self.read_data(
+             pc_list, color_list, conf_list, edge_color_list
+         )
+         self.cam_dict = cam_dict
+         self.num_frames = len(self.all_steps)
++
++        # Presentation state + scale-aware defaults.
++        self._viser_port = port
++        self._play_dir = 1
++        self._orbit_resume_at = 0.0
++        self._orbit_last_set = {}
++        self._orbit_mode = "circle"
++        self._drone_phase = 0.0
++        self._cam_gizmo = None
++        self._cam_gizmo_last = np.eye(3)
++        try:
++            self._scene_center, self._scene_scale = self._compute_scene_center_and_scale()
++        except Exception:
++            self._scene_center, self._scene_scale = np.zeros(3), 1.0
++        if self.point_size <= 2e-5:
++            # The demo default is nearly invisible from overview distance; use the
++            # tuned presentation default (still adjustable via the live slider).
++            self.point_size = 0.01078
+         self.image_mask = image_mask
+         self.show_camera = show_camera
+         self.on_replay = False
+@@ -313,8 +351,34 @@ class PointCloudViewer:
+             else:
+                 self.current_frame_image = None
+ 
+-        # Preset view direction buttons
+-        with self.server.gui.add_folder("Reset View Direction"):
++        # Advanced (collapsed): upright fallback. Orbit controls live in the overlay
++        # now, so their handles are created hidden (they remain the engine's state).
++        with self.server.gui.add_folder("Advanced", expand_by_default=False):
++            self.orbit_checkbox = self.server.gui.add_checkbox(
++                "Auto-orbit", initial_value=True, visible=False)
++            self.orbit_speed = self.server.gui.add_slider(
++                "Orbit speed", min=2, max=30, step=1, initial_value=9, visible=False)
++            btn_flip = self.server.gui.add_button(
++                "Flip scene upside down",
++                hint="Use when the automatic upright estimate lands inverted.")
++            btn_save_orient = self.server.gui.add_button(
++                "Save orientation",
++                hint="Persist the current orientation (including any gizmo rotation) "
++                     "so this scene always reloads this way.")
++            self.orient_status = self.server.gui.add_text(
++                "Up estimate", initial_value=str(self._orientation_info.get("source", "n/a")))
++
++        @btn_flip.on_click
++        def _(_) -> None:
++            self._flip_scene()
++
++        @btn_save_orient.on_click
++        def _(_) -> None:
++            self._save_orientation_clicked()
++
++        # Preset view direction buttons: replaced by the overlay navigation gizmo,
++        # kept as the engine behind snap commands (hidden folder).
++        with self.server.gui.add_folder("Reset View Direction", visible=False):
+             btn_look_at_center = self.server.gui.add_button(
+                 "Look At Scene Center",
+                 hint="Reset orbit center to the scene center (fixes orbit after dragging).",
+@@ -347,6 +411,31 @@ class PointCloudViewer:
+                 "First Camera",
+                 hint="Reset to the first camera's viewpoint.",
+             )
++            btn_bottom = self.server.gui.add_button(
++                "Bottom (+Y)",
++                hint="View scene from below.",
++            )
++            btn_home = self.server.gui.add_button(
++                "Home (3/4 overview)",
++                hint="Return to the default pulled-back hero framing.",
++            )
++            cam_gizmo_cb = self.server.gui.add_checkbox(
++                "Camera orbit gizmo", initial_value=False,
++                hint="Show rotation rings that orbit the CAMERA around the scene "
++                     "(the model itself stays put).")
++
++        @btn_bottom.on_click
++        def _(_) -> None:
++            self._reset_view_to_direction(
++                np.array([0.0, 1.0, 0.0]), up=np.array([0.0, 0.0, -1.0]))
++
++        @btn_home.on_click
++        def _(_) -> None:
++            self._hero_view(smooth=True)
++
++        @cam_gizmo_cb.on_update
++        def _(_) -> None:
++            self._toggle_camera_gizmo(cam_gizmo_cb.value)
+ 
+         @btn_look_at_center.on_click
+         def _(_) -> None:
+@@ -405,6 +494,12 @@ class PointCloudViewer:
+         self.psize_slider = self.server.gui.add_slider(
+             "Point Size", min=0.00001, max=0.1, step=0.00001, initial_value=self.point_size
+         )
++        self.pstyle_dropdown = self.server.gui.add_dropdown(
++            "Point Style",
++            options=("Squares", "Circles"),
++            initial_value="Squares",
++            hint="Solid point sprites. (Soft splats were removed: too GPU-heavy.)",
++        )
+         self.camsize_slider = self.server.gui.add_slider(
+             "Camera Size", min=0.01, max=0.5, step=0.01, initial_value=0.1
+         )
+@@ -423,7 +518,7 @@ class PointCloudViewer:
+         )
+ 
+         # Screenshot controls
+-        with self.server.gui.add_folder("Screenshot"):
++        with self.server.gui.add_folder("Screenshot", visible=False):
+             self.screenshot_button = self.server.gui.add_button("Take Screenshot")
+             self.screenshot_resolution = self.server.gui.add_dropdown(
+                 "Resolution",
+@@ -442,7 +537,7 @@ class PointCloudViewer:
+             self._take_screenshot(event.client)
+ 
+         # GLB export controls
+-        with self.server.gui.add_folder("Export GLB"):
++        with self.server.gui.add_folder("Export GLB", expand_by_default=False):
+             self.glb_output_path = self.server.gui.add_text(
+                 "Output Path", initial_value="export.glb"
+             )
+@@ -509,8 +604,32 @@ class PointCloudViewer:
+         def _(_) -> None:
+             self._export_glb()
+ 
++        # Point-cloud export: plain .ply and a Gaussian-splat .ply (Mac wrapper addition).
++        with self.server.gui.add_folder("Export Point Cloud", expand_by_default=False):
++            self.ply_output_path = self.server.gui.add_text(
++                "PLY path",
++                initial_value=os.path.join(os.path.expanduser("~"), "Downloads",
++                                           "reconstruction.ply"))
++            self.ply_export_button = self.server.gui.add_button(
++                "Export PLY",
++                hint="Save the colored reconstruction point cloud as a .ply "
++                     "(MeshLab / CloudCompare / Blender).")
++            self.splat_export_button = self.server.gui.add_button(
++                "Export Splat (.ply)",
++                hint="Save a Gaussian-splat .ply: each point becomes a small isotropic "
++                     "Gaussian (loads in SuperSplat / Polycam splat viewers).")
++            self.ply_status = self.server.gui.add_text("Status", initial_value="Ready")
++
++        @self.ply_export_button.on_click
++        def _(_) -> None:
++            self._export_ply(as_splat=False)
++
++        @self.splat_export_button.on_click
++        def _(_) -> None:
++            self._export_ply(as_splat=True)
++
+         # Video saving controls
+-        with self.server.gui.add_folder("Video Saving"):
++        with self.server.gui.add_folder("Video Saving", visible=False):
+             self.save_video_button = self.server.gui.add_button("Save Video", disabled=False)
+             self.video_output_path = self.server.gui.add_text("Output Path", initial_value="output_pointcloud.mp4")
+             self.video_save_fps = self.server.gui.add_slider("Video FPS", min=10, max=60, step=1, initial_value=30)
+@@ -540,7 +659,12 @@ class PointCloudViewer:
+         @self.psize_slider.on_update
+         def _(_) -> None:
+             for handle in self.pc_handles:
+-                handle.point_size = self.psize_slider.value
++                if hasattr(handle, "point_size"):
++                    handle.point_size = self.psize_slider.value
++
++        @self.pstyle_dropdown.on_update
++        def _(_) -> None:
++            self._regenerate_point_clouds()
+ 
+         @self.camsize_slider.on_update
+         def _(_) -> None:
+@@ -570,6 +694,30 @@ class PointCloudViewer:
+         def _(_) -> None:
+             self._regenerate_cameras()
+ 
++        # Minimal-UI pass: the overlay owns these controls now; the handles stay
++        # alive as engine state but disappear from the side panel.
++        for _h in (gui_reset_up, button3, button4, self.focal_slider,
++                   self.psize_slider, self.pstyle_dropdown, self.camsize_slider,
++                   self.downsample_slider, self.show_camera_checkbox,
++                   self.vis_threshold_slider, self.camera_downsample_slider):
++            try:
++                _h.visible = False
++            except Exception:
++                pass
++
++        # Overlay bootstrap: added HERE (end of GUI setup) so it is one of the first
++        # persistent messages a client applies. The control API tolerates being hit
++        # before animate() creates the playback handles (it returns safe defaults).
++        try:
++            from lingbot_map.vis import presentation
++            control_port = int(self._viser_port) + 10
++            if presentation.ControlServer(self, control_port).start():
++                self.server.gui.add_html(presentation.bootstrap_html(control_port))
++                print(f"[presentation] playback strip control on :{control_port}")
++        except Exception as e:
++            print(f"[presentation] playback strip unavailable "
++                  f"(panel controls still active): {e!r}")
++
+     def _regenerate_point_clouds(self):
+         """Regenerate all point clouds with current settings."""
+         if not hasattr(self, 'frame_nodes'):
+@@ -595,13 +743,7 @@ class PointCloudViewer:
+             )
+ 
+             self.vis_pts_list.append(pred_pts)
+-            handle = self.server.scene.add_point_cloud(
+-                name=f"/frames/{step}/pred_pts",
+-                points=pred_pts,
+-                colors=pc_color,
+-                point_size=self.psize_slider.value,
+-            )
+-            self.pc_handles.append(handle)
++            self.pc_handles.append(self._create_point_node(step, pred_pts, pc_color))
+ 
+     def _regenerate_cameras(self):
+         """Regenerate camera visualizations with current settings."""
+@@ -793,6 +935,86 @@ class PointCloudViewer:
+         self.glb_status.value = f"Saved: {output_path} ({n_pts:,} {mode_str})"
+         print(f"GLB exported to {output_path} ({n_pts:,} {mode_str})")
+ 
++    def _export_ply(self, as_splat: bool = False):
++        """Export the reconstruction as a .ply. Plain colored point cloud by default, or a
++        Gaussian-splat .ply when as_splat=True. Uses the same filtered/downsampled points
++        the viewer shows, and saves to the path in the 'Export Point Cloud' panel."""
++        try:
++            self.ply_status.value = "Collecting points..."
++            all_points, all_colors = [], []
++            for step in self.all_steps:
++                pcd = self.pcs[step]
++                pts, cols = self.parse_pc_data(
++                    pcd["pc"], pcd["color"], pcd["conf"], pcd.get("edge_color", None),
++                    set_border_color=False,
++                    downsample_factor=self.downsample_slider.value,
++                )
++                if len(pts) > 0:
++                    if cols.dtype != np.uint8:
++                        cols = (np.clip(cols, 0, 1) * 255).astype(np.uint8)
++                    all_points.append(np.asarray(pts, dtype=np.float32))
++                    all_colors.append(np.asarray(cols[:, :3], dtype=np.uint8))
++            if not all_points:
++                self.ply_status.value = "Error: no points to export"
++                return
++            verts = np.concatenate(all_points, axis=0).astype(np.float32)
++            cols = np.concatenate(all_colors, axis=0).astype(np.uint8)
++
++            out = (self.ply_output_path.value or "").strip() or "results/reconstruction.ply"
++            if not out.lower().endswith(".ply"):
++                out += ".ply"
++            if as_splat:
++                out = out[:-4] + "_splat.ply"   # keep the splat separate from the plain PLY
++            out = os.path.abspath(out)
++            os.makedirs(os.path.dirname(out), exist_ok=True)
++
++            if as_splat:
++                self._write_gaussian_splat_ply(out, verts, cols)
++                kind = "Gaussian-splat .ply"
++            else:
++                import trimesh
++                trimesh.PointCloud(vertices=verts, colors=cols).export(out)
++                kind = "point-cloud .ply"
++            self.ply_status.value = f"Saved {len(verts):,} pts -> {out}"
++            print(f"[wrapper] exported {kind}: {out} ({len(verts):,} points)")
++        except Exception as e:
++            self.ply_status.value = f"Error: {e}"
++            print(f"[wrapper] PLY export failed: {e!r}")
++
++    @staticmethod
++    def _write_gaussian_splat_ply(path, verts, cols):
++        """Write a minimal SH-degree-0 Gaussian-splat .ply from a colored point cloud.
++
++        Each point becomes an isotropic Gaussian: color -> SH DC term, a small fixed scale
++        derived from point spacing, identity rotation, high opacity. These are NOT trained
++        Gaussians, just a splat-viewer-friendly rendering of the reconstructed points.
++        """
++        n = int(len(verts))
++        cf = cols.astype(np.float32) / 255.0
++        C0 = 0.28209479177387814  # SH degree-0 basis constant
++        f_dc = (cf - 0.5) / C0
++        lo = np.percentile(verts, 1, axis=0)
++        hi = np.percentile(verts, 99, axis=0)
++        diag = float(np.linalg.norm(hi - lo)) or 1.0
++        radius = max(diag / (max(n, 1) ** (1.0 / 3.0)) * 0.5, 1e-5)
++        log_scale = np.float32(np.log(radius))
++        fields = ['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2',
++                  'opacity', 'scale_0', 'scale_1', 'scale_2',
++                  'rot_0', 'rot_1', 'rot_2', 'rot_3']
++        arr = np.zeros(n, dtype=np.dtype([(k, '<f4') for k in fields]))
++        arr['x'], arr['y'], arr['z'] = verts[:, 0], verts[:, 1], verts[:, 2]
++        arr['f_dc_0'], arr['f_dc_1'], arr['f_dc_2'] = f_dc[:, 0], f_dc[:, 1], f_dc[:, 2]
++        arr['opacity'] = np.float32(4.0)          # sigmoid(4) ~ 0.98
++        arr['scale_0'] = arr['scale_1'] = arr['scale_2'] = log_scale
++        arr['rot_0'] = np.float32(1.0)            # identity quaternion (w, x, y, z)
++        header = ("ply\nformat binary_little_endian 1.0\n"
++                  f"element vertex {n}\n"
++                  + "".join(f"property float {k}\n" for k in fields)
++                  + "end_header\n").encode("ascii")
++        with open(path, "wb") as fh:
++            fh.write(header)
++            fh.write(arr.tobytes())
++
+     @staticmethod
+     def _build_trajectory_tube(positions, radius, colormap, num_cameras):
+         """Build a tube mesh following camera trajectory with per-segment color.
+@@ -852,15 +1074,25 @@ class PointCloudViewer:
+         return trimesh.util.concatenate(segments)
+ 
+     def update_frame_visibility(self):
+-        """Show all frames up to the current timestep (or only the current one in 4D mode)."""
++        """Show all frames up to the current timestep (or only the current one in 4D mode).
++
++        Sends only the visibility deltas since the last call, so per-tick playback cost
++        stays constant instead of scaling with frame count."""
+         if not hasattr(self, 'frame_nodes') or not hasattr(self, 'gui_timestep'):
+             return
+ 
+         current_timestep = self.gui_timestep.value
++        desired = tuple(
++            (i <= current_timestep if not self.fourd else i == current_timestep)
++            for i in range(len(self.frame_nodes))
++        )
++        prev = getattr(self, "_vis_state", None)
++        if prev == desired:
++            return
+         for i, frame_node in enumerate(self.frame_nodes):
+-            frame_node.visible = (
+-                i <= current_timestep if not self.fourd else i == current_timestep
+-            )
++            if prev is None or prev[i] != desired[i]:
++                frame_node.visible = desired[i]
++        self._vis_state = desired
+ 
+     def _move_to_camera(self, frame_idx: int, smooth: bool = True):
+         """Move viewer camera to match reconstructed camera at given frame."""
+@@ -995,8 +1227,44 @@ class PointCloudViewer:
+         )
+         aspect_panel = client.gui.add_text("aspect:", "1.0")
+ 
++        # Hero presentation: frame the upright scene from the 3/4 overview on join,
++        # with a wider-angle default FOV for a more open look.
++        try:
++            self._hero_view(client=client, smooth=False)
++            client.camera.fov = float(np.deg2rad(88.0))
++        except Exception:
++            pass
++
++        drag_eps = float(getattr(self, "_scene_scale", 1.0)) * 0.02
++
+         @client.camera.on_update
+         def _(_: viser.CameraHandle):
++            # A camera update that deviates from the orbit engine's last set position
++            # is a manual drag: pause the auto-orbit briefly and let it resume from
++            # wherever the user leaves the camera.
++            try:
++                # Only a deviation from the orbit engine's own recent positions is a
++                # manual drag. A short history (not just the latest) is compared,
++                # because client echoes lag the engine by a tick; fast Multi moves
++                # step farther per tick than the epsilon, so single-value matching
++                # misread every echo as a drag and kept re-pausing the engine.
++                hist = self._orbit_last_set.get(client.client_id)
++                pos = np.asarray(client.camera.position, dtype=float)
++                if hist:
++                    # The client damps camera changes, so echoes land BETWEEN the
++                    # engine's set positions. Measure distance to the polyline
++                    # through recent engine positions, not to the points alone.
++                    d = np.linalg.norm(pos - hist[0])
++                    for a, b in zip(hist, hist[1:]):
++                        ab = b - a
++                        tt = float(np.clip(np.dot(pos - a, ab)
++                                           / max(float(np.dot(ab, ab)), 1e-12), 0, 1))
++                        d = min(d, float(np.linalg.norm(pos - (a + tt * ab))))
++                    if d > drag_eps:
++                        self._orbit_resume_at = max(
++                            self._orbit_resume_at, time.time() + 2.5)
++            except Exception:
++                pass
+             with self.server.atomic():
+                 wxyz_panel.value = f"{client.camera.wxyz}"
+                 position_panel.value = f"{client.camera.position}"
+@@ -1095,6 +1363,30 @@ class PointCloudViewer:
+ 
+         return pred_pts, color
+ 
++    def _create_point_node(self, step, pred_pts, pc_color):
++        """Create the render node for one frame's points (solid sprites; the soft
++        Gaussian-splat style was removed as too GPU-demanding)."""
++        name = f"/frames/{step}/pred_pts"
++        style = getattr(self, "pstyle_dropdown", None)
++        style = style.value if style is not None else "Squares"
++        shape = "circle" if style == "Circles" else "square"
++        return self.server.scene.add_point_cloud(
++            name,
++            points=pred_pts,
++            colors=pc_color,
++            point_size=self.psize_slider.value,
++            point_shape=shape,
++        )
++
++    def _debounced_pc_rebuild(self, delay: float = 0.35):
++        """Rebuild point nodes once the slider settles (splat covariances are baked)."""
++        timer = getattr(self, "_pc_rebuild_timer", None)
++        if timer is not None:
++            timer.cancel()
++        self._pc_rebuild_timer = threading.Timer(delay, self._regenerate_point_clouds)
++        self._pc_rebuild_timer.daemon = True
++        self._pc_rebuild_timer.start()
++
+     def add_pc(self, step):
+         """Add point cloud for a frame."""
+         pc = self.pcs[step]["pc"]
+@@ -1108,14 +1400,7 @@ class PointCloudViewer:
+         )
+ 
+         self.vis_pts_list.append(pred_pts)
+-        self.pc_handles.append(
+-            self.server.scene.add_point_cloud(
+-                name=f"/frames/{step}/pred_pts",
+-                points=pred_pts,
+-                colors=color,
+-                point_size=self.psize_slider.value,
+-            )
+-        )
++        self.pc_handles.append(self._create_point_node(step, pred_pts, color))
+ 
+     def add_camera(self, step):
+         """Add camera visualization for a frame."""
+@@ -1166,15 +1451,28 @@ class PointCloudViewer:
+ 
+     def animate(self):
+         """Setup and run animation controls."""
+-        with self.server.gui.add_folder("Playback"):
++        with self.server.gui.add_folder("Playback", visible=False):
++            # Defaults changed for the hero presentation: load with the full cloud
++            # visible (last frame) and paused; the bottom strip drives playback.
+             self.gui_timestep = self.server.gui.add_slider(
+-                "Train Step", min=0, max=self.num_frames - 1, step=1, initial_value=0, disabled=False
++                "Frame", min=0, max=max(0, self.num_frames - 1), step=1,
++                initial_value=max(0, self.num_frames - 1), disabled=False
+             )
+             gui_next_frame = self.server.gui.add_button("Next Step", disabled=False)
+             gui_prev_frame = self.server.gui.add_button("Prev Step", disabled=False)
+-            gui_playing = self.server.gui.add_checkbox("Playing", True)
++            gui_playing = self.server.gui.add_checkbox("Playing", False)
+             gui_framerate = self.server.gui.add_slider("FPS", min=1, max=60, step=0.1, initial_value=20)
+             gui_framerate_options = self.server.gui.add_button_group("FPS options", ("10", "20", "30", "60"))
++            self.loop_checkbox = self.server.gui.add_checkbox(
++                "Loop", initial_value=True, hint="Restart from the first frame at the end.")
++            self.pingpong_checkbox = self.server.gui.add_checkbox(
++                "Ping-pong", initial_value=False,
++                hint="Play to the end, then reverse, and repeat.")
++            self.follow_checkbox = self.server.gui.add_checkbox(
++                "Follow camera", initial_value=True,
++                hint="During playback, fly the viewpoint along the solved trajectory.")
++        self.gui_playing = gui_playing
++        self.gui_framerate = gui_framerate
+ 
+         @gui_next_frame.on_click
+         def _(_) -> None:
+@@ -1196,23 +1494,27 @@ class PointCloudViewer:
+ 
+         prev_timestep = self.gui_timestep.value
+ 
++        self._last_frame_img_at = 0.0
++
+         @self.gui_timestep.on_update
+         def _(_) -> None:
+             nonlocal prev_timestep
+             current_timestep = self.gui_timestep.value
+ 
++            # The panel's current-frame image is expensive to re-encode (hundreds of
++            # ms), which starves playback. Update it only when paused or scrubbing.
+             if self.current_frame_image is not None and hasattr(self, 'original_images'):
+-                if current_timestep < len(self.original_images):
++                if (current_timestep < len(self.original_images)
++                        and not self.gui_playing.value):
+                     self.current_frame_image.image = self.original_images[current_timestep]
+ 
+             with self.server.atomic():
+-                self.frame_nodes[current_timestep].visible = True
+-                self.frame_nodes[prev_timestep].visible = False
++                self.update_frame_visibility()
+             self.server.flush()
+ 
+             prev_timestep = current_timestep
+ 
+-        self.server.scene.add_frame("/frames", show_axes=False)
++        self._frames_handle = self.server.scene.add_frame("/frames", show_axes=False)
+         self.frame_nodes = []
+         for i in range(self.num_frames):
+             step = self.all_steps[i]
+@@ -1225,16 +1527,51 @@ class PointCloudViewer:
+                 if i % downsample_factor == 0:
+                     self.add_camera(step)
+ 
+-        prev_timestep = self.gui_timestep.value
+-        while True:
+-            if self.on_replay:
+-                pass
+-            else:
+-                if gui_playing.value:
+-                    self.gui_timestep.value = (self.gui_timestep.value + 1) % self.num_frames
+-                self.update_frame_visibility()
++        # Ground/work plane + rotation gizmo (added by the Mac wrapper).
++        self._add_ground_and_gizmo()
+ 
+-            time.sleep(1.0 / gui_framerate.value)
++        # Start with the full accumulated cloud visible (hero state).
++        self.update_frame_visibility()
++
++        # Auto-orbit engine (the overlay control server + bootstrap are created at
++        # the end of _setup_gui so the overlay script arrives EARLY in the GUI
++        # message stream, before the heavy point buffers; that lets it hide the
++        # built-in panel the moment it mounts instead of flashing it for seconds).
++        threading.Thread(target=self._orbit_loop, daemon=True).start()
++
++        # Playback transport: loop / ping-pong / camera follow / reveal-accumulate.
++        while True:
++            try:
++                if not self.on_replay and gui_playing.value and self.num_frames > 1:
++                    t = self.gui_timestep.value
++                    if self.pingpong_checkbox.value:
++                        nt = t + self._play_dir
++                        if nt >= self.num_frames:
++                            self._play_dir = -1
++                            nt = max(0, self.num_frames - 2)
++                        elif nt < 0:
++                            self._play_dir = 1
++                            nt = min(self.num_frames - 1, 1)
++                    else:
++                        nt = t + 1
++                        if nt >= self.num_frames:
++                            if self.loop_checkbox.value:
++                                nt = 0
++                            else:
++                                nt = t
++                                gui_playing.value = False
++                    if nt != t:
++                        self.gui_timestep.value = nt
++                    self.update_frame_visibility()
++                    if self.follow_checkbox.value and gui_playing.value:
++                        self._move_to_camera(self.gui_timestep.value, smooth=False)
++                        # Keep the orbit from fighting the trajectory right after pause.
++                        self._orbit_resume_at = time.time() + 2.0
++                elif not self.on_replay and not gui_playing.value:
++                    self.update_frame_visibility()
++                time.sleep(1.0 / gui_framerate.value)
++            except Exception:
++                time.sleep(0.5)
+ 
+     def _take_screenshot(self, client: Optional[Any] = None):
+         """Capture a screenshot from the current view and save to file.
+@@ -1422,6 +1759,641 @@ class PointCloudViewer:
+                         cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+             return frame
+ 
++    def _add_ground_and_gizmo(self):
++        """Add a toggleable ground/work-plane grid and a rotation gizmo.
++
++        The gizmo spins the whole `/frames` reconstruction about its own center, which
++        is a much easier way to reorient the model than free-orbiting the camera. Wrapped
++        in try/except so a helper failure can never take down the viewer.
++        """
++        try:
++            import viser.transforms as tf
++            center, scale = self._compute_scene_center_and_scale()
++            center = np.asarray(center, dtype=float).reshape(3)
++            scale = float(scale) if scale and np.isfinite(scale) and scale > 0 else 1.0
++            extent = scale * 4.0
++
++            with self.server.gui.add_folder("Scene helpers", expand_by_default=False):
++                show_ground = self.server.gui.add_checkbox("Ground / work plane", initial_value=True)
++                ground_height = self.server.gui.add_slider(
++                    "Ground height",
++                    min=float(center[1] - extent), max=float(center[1] + extent),
++                    step=float(extent / 100.0), initial_value=float(center[1]),
++                )
++                show_gizmo = self.server.gui.add_checkbox(
++                    "Rotation gizmo", initial_value=False,
++                    hint="Drag the rings to rotate the whole model about its center.",
++                )
++                reset_rot = self.server.gui.add_button("Reset rotation")
++
++            # Horizontal grid in the XZ plane (Y is the vertical axis the Top view uses).
++            ground = self.server.scene.add_grid(
++                "/ground", width=extent, height=extent, plane="xz",
++                cell_size=float(extent / 40.0), section_size=float(extent / 8.0),
++                position=(float(center[0]), float(center[1]), float(center[2])),
++                visible=True,
++            )
++            # Rotation-only gizmo pinned at the scene center. Stored on self so the
++            # upright-fallback controls (flip / save orientation) can drive it too.
++            gizmo = self.server.scene.add_transform_controls(
++                "/rot_gizmo", scale=float(scale * 1.2),
++                disable_axes=True, disable_sliders=True,
++                position=tuple(center.tolist()), visible=False,
++            )
++            self._model_gizmo = gizmo
++            self._model_gizmo_center = np.asarray(center, dtype=float)
++
++            @show_ground.on_update
++            def _(_):
++                ground.visible = show_ground.value
++
++            @ground_height.on_update
++            def _(_):
++                ground.position = (float(center[0]), float(ground_height.value), float(center[2]))
++
++            @show_gizmo.on_update
++            def _(_):
++                gizmo.visible = show_gizmo.value
++
++            @gizmo.on_update
++            def _(_):
++                self._apply_model_gizmo()
++
++            @reset_rot.on_click
++            def _(_):
++                gizmo.wxyz = (1.0, 0.0, 0.0, 0.0)
++                self._frames_handle.wxyz = (1.0, 0.0, 0.0, 0.0)
++                self._frames_handle.position = (0.0, 0.0, 0.0)
++        except Exception as e:
++            print(f"[wrapper] ground/gizmo helpers skipped: {e!r}")
++
++    # ------------------------------------------------------------------
++    # Presentation layer (Mac wrapper): hero view, auto-orbit, camera gizmo,
++    # upright fallback, playback transport.
++    # ------------------------------------------------------------------
++
++    def _apply_model_gizmo(self):
++        """Apply the model gizmo's rotation to the /frames root (about scene center)."""
++        gz = getattr(self, "_model_gizmo", None)
++        if gz is None or not hasattr(self, "_frames_handle"):
++            return
++        center = self._model_gizmo_center
++        R = tf.SO3(np.asarray(gz.wxyz, dtype=float))
++        self._frames_handle.wxyz = tuple(np.asarray(gz.wxyz, dtype=float).tolist())
++        self._frames_handle.position = tuple((center - R.apply(center)).tolist())
++
++    def _flip_scene(self):
++        """Manual upright fallback: rotate the whole model 180 degrees about the
++        horizontal Z axis through the scene center (composes with the gizmo)."""
++        gz = getattr(self, "_model_gizmo", None)
++        if gz is None:
++            return
++        flip = tf.SO3.from_z_radians(np.pi)
++        current = tf.SO3(np.asarray(gz.wxyz, dtype=float))
++        gz.wxyz = tuple(np.asarray((flip @ current).wxyz, dtype=float).tolist())
++        self._apply_model_gizmo()
++
++    def _save_orientation_clicked(self):
++        """Persist current orientation = cached upright R composed with any manual
++        gizmo rotation, so the scene always reloads exactly as posed now."""
++        try:
++            from lingbot_map.vis import presentation
++            if not self._orientation_cache:
++                self.orient_status.value = "no cache path"
++                return
++            gz = getattr(self, "_model_gizmo", None)
++            R_g = (tf.SO3(np.asarray(gz.wxyz, dtype=float)).as_matrix()
++                   if gz is not None else np.eye(3))
++            R_total = R_g @ np.asarray(self._orientation_R, dtype=np.float64)
++            presentation.save_orientation(
++                self._orientation_cache, R_total, self._orientation_center,
++                {"source": "manual"})
++            self.orient_status.value = "saved (manual)"
++            print(f"[presentation] orientation saved: {self._orientation_cache}")
++        except Exception as e:
++            self.orient_status.value = f"save failed: {e}"
++
++    def _hero_view(self, client=None, smooth: bool = True):
++        """Pulled-back 3/4 overview of the upright scene (the default framing)."""
++        center, scale = self._scene_center, self._scene_scale
++        d = np.array([0.55, -0.52, 0.65])
++        d = d / np.linalg.norm(d)
++        position = center + d * scale * 1.9
++        up = (0.0, -1.0, 0.0)
++        clients = [client] if client is not None else list(self.server.get_clients().values())
++        for c in clients:
++            if smooth:
++                self._smooth_camera_transition(
++                    c, target_position=position, target_look_at=center,
++                    target_up=up, duration=0.6)
++            else:
++                c.camera.up_direction = up
++                c.camera.position = tuple(position)
++                c.camera.look_at = tuple(center)
++
++    def _toggle_camera_gizmo(self, on: bool):
++        """Corner-style orientation gizmo: rotation rings that orbit the camera
++        around the scene center (the model does not move)."""
++        if self._cam_gizmo is None:
++            if not on:
++                return
++            center, scale = self._scene_center, self._scene_scale
++            self._cam_gizmo = self.server.scene.add_transform_controls(
++                "/cam_orbit_gizmo", scale=float(scale * 1.5),
++                disable_axes=True, disable_sliders=True,
++                position=tuple(np.asarray(center, dtype=float).tolist()), visible=True)
++            self._cam_gizmo_last = np.eye(3)
++
++            @self._cam_gizmo.on_update
++            def _(_):
++                Rn = tf.SO3(np.asarray(self._cam_gizmo.wxyz, dtype=float)).as_matrix()
++                Rd = Rn @ self._cam_gizmo_last.T
++                self._cam_gizmo_last = Rn
++                c = np.asarray(self._scene_center, dtype=float)
++                self._orbit_resume_at = time.time() + 3.0
++                for cl in self.server.get_clients().values():
++                    p = np.asarray(cl.camera.position, dtype=float) - c
++                    up = Rd @ np.asarray(cl.camera.up_direction, dtype=float)
++                    cl.camera.up_direction = tuple(up.tolist())
++                    cl.camera.position = tuple((c + Rd @ p).tolist())
++                    cl.camera.look_at = tuple(c.tolist())
++        else:
++            self._cam_gizmo.visible = on
++
++    def _orbit_loop(self):
++        """Slow smooth orbit around the scene center while idle. Runs forever in a
++        daemon thread; playback and recent user input pause it."""
++        while True:
++            time.sleep(1.0 / 30.0)
++            try:
++                if not getattr(self, "orbit_checkbox", None) or not self.orbit_checkbox.value:
++                    continue
++                if getattr(self, "gui_playing", None) is not None and self.gui_playing.value:
++                    continue
++                if getattr(self, "on_replay", False) or time.time() < self._orbit_resume_at:
++                    continue
++                c = np.asarray(self._scene_center, dtype=float)
++                mode = getattr(self, "_orbit_mode", "circle")
++                if mode == "drone":
++                    anchors = self._drone_path()
++                    if anchors is None:
++                        continue
++                    # Eased ping-pong phase along the spline (smoothstep at the ends
++                    # removes the velocity snap when the flight reverses).
++                    step = float(self.orbit_speed.value) / (360.0 * 30.0)
++                    self._drone_phase = (getattr(self, "_drone_phase", 0.0) + step) % 2.0
++                    tri = self._drone_phase
++                    forward = tri <= 1.0
++                    tri = tri if forward else 2.0 - tri
++                    te = tri * tri * (3 - 2 * tri)
++                    pos = self._spline_eval(anchors, te)
++                    la = te + (0.06 if forward else -0.06)
++                    ahead = self._spline_eval(anchors, la)
++                    if np.linalg.norm(ahead - pos) < 1e-6:
++                        ahead = c
++                    for cl in self.server.get_clients().values():
++                        hist = self._orbit_last_set.setdefault(cl.client_id, [])
++                        hist.append(np.asarray(pos, dtype=float))
++                        del hist[:-3]
++                        cl.camera.up_direction = (0.0, -1.0, 0.0)
++                        cl.camera.position = tuple(pos.tolist())
++                        cl.camera.look_at = tuple(ahead.tolist())
++                elif mode == "multi":
++                    try:
++                        self._multi_tick()
++                    except Exception as e:
++                        now = time.time()
++                        if now - getattr(self, "_multi_err_at", 0) > 2.0:
++                            self._multi_err_at = now
++                            print(f"[overlay] multi tick error: {e!r}")
++                        raise
++                else:
++                    ang = np.deg2rad(float(self.orbit_speed.value)) / 30.0
++                    ca, sa = np.cos(ang), np.sin(ang)
++                    for cl in self.server.get_clients().values():
++                        p = np.asarray(cl.camera.position, dtype=float) - c
++                        x, z = p[0], p[2]
++                        p[0] = x * ca - z * sa
++                        p[2] = x * sa + z * ca
++                        pos = c + p
++                        hist = self._orbit_last_set.setdefault(cl.client_id, [])
++                        hist.append(np.asarray(pos, dtype=float))
++                        del hist[:-3]
++                        cl.camera.position = tuple(pos.tolist())
++                        cl.camera.look_at = tuple(c.tolist())
++            except Exception:
++                time.sleep(0.5)
++
++    def playback_state(self) -> dict:
++        """State snapshot for the viewport overlay (polled at ~10 Hz)."""
++        try:
++            cam = None
++            fov_deg = None
++            clients = list(self.server.get_clients().values())
++            if clients:
++                c = clients[0].camera
++                cam = {"wxyz": [float(x) for x in c.wxyz]}
++                try:
++                    fov_deg = float(np.rad2deg(c.fov))
++                except Exception:
++                    fov_deg = None
++            return {
++                "pshape": ("circle" if self.pstyle_dropdown.value == "Circles"
++                           else "square"),
++                "fov": fov_deg,
++                "cams": getattr(self, "_cam_display", "icons"),
++                "f": int(self.gui_timestep.value),
++                "n": int(self.num_frames),
++                "playing": bool(self.gui_playing.value),
++                "loop": bool(self.loop_checkbox.value),
++                "pingpong": bool(self.pingpong_checkbox.value),
++                "fps": float(self.gui_framerate.value),
++                "orbit": bool(self.orbit_checkbox.value),
++                "orbit_mode": getattr(self, "_orbit_mode", "circle"),
++                "orbit_speed": float(self.orbit_speed.value),
++                "psize": float(self.psize_slider.value),
++                "conf": float(self.vis_threshold_slider.value),
++                "cam": cam,
++                "toast": getattr(self, "_toast", None),
++            }
++        except Exception:
++            return {"f": 0, "n": 0, "playing": False, "loop": True,
++                    "pingpong": False, "fps": 20.0, "orbit": False,
++                    "orbit_mode": "circle", "orbit_speed": 9, "psize": 0.01,
++                    "conf": 5.0, "cam": None, "toast": None}
++
++    def _set_toast(self, msg: str):
++        self._toast_seq = getattr(self, "_toast_seq", 0) + 1
++        self._toast = {"seq": self._toast_seq, "msg": msg}
++
++    def playback_command(self, op: str, v=None):
++        """Commands from the viewport overlay (and any other remote)."""
++        if op == "play":
++            if (self.gui_timestep.value >= self.num_frames - 1
++                    and not self.pingpong_checkbox.value):
++                self.gui_timestep.value = 0
++            self._play_dir = 1
++            self.gui_playing.value = True
++        elif op == "pause":
++            self.gui_playing.value = False
++        elif op == "seek" and v is not None:
++            f = max(0, min(self.num_frames - 1, int(float(v))))
++            self.gui_playing.value = False
++            self.gui_timestep.value = f
++            self.update_frame_visibility()
++            if getattr(self, "follow_checkbox", None) and self.follow_checkbox.value:
++                self._move_to_camera(f, smooth=False)
++        elif op == "loop":
++            self.loop_checkbox.value = bool(int(v or 0))
++        elif op == "pingpong":
++            self.pingpong_checkbox.value = bool(int(v or 0))
++        elif op == "fps" and v is not None:
++            self.gui_framerate.value = float(max(1.0, min(60.0, float(v))))
++        elif op == "home":
++            self.gui_playing.value = False
++            self._hero_view(smooth=True)
++        elif op == "orbit":
++            self.orbit_checkbox.value = bool(int(v or 0))
++        elif op == "orbit_speed" and v is not None:
++            self.orbit_speed.value = float(max(2, min(30, float(v))))
++        elif op == "orbit_mode" and v in ("circle", "drone", "multi"):
++            self._orbit_mode = v
++            if v == "multi":
++                self._multi = None  # fresh shuffled cycle each time it is selected
++        elif op == "cams" and v in ("icons", "line", "off"):
++            self._set_cam_display(str(v))
++        elif op == "psize" and v is not None:
++            self.psize_slider.value = float(max(1e-5, min(0.1, float(v))))
++        elif op == "conf" and v is not None:
++            self.vis_threshold_slider.value = float(max(0.0, min(20.0, float(v))))
++        elif op == "snap" and v is not None:
++            self._snap_view(str(v))
++        elif op == "orbit_by" and v is not None:
++            try:
++                yaw, pitch = (float(x) for x in str(v).split(","))
++                self._orbit_camera_by(yaw, pitch)
++            except Exception:
++                pass
++        elif op == "screenshot":
++            threading.Thread(target=self._shot_to_downloads, daemon=True).start()
++        elif op == "export_glb":
++            threading.Thread(target=self._glb_to_downloads, daemon=True).start()
++        elif op == "export_splat":
++            threading.Thread(target=self._splat_to_downloads, daemon=True).start()
++        elif op == "pshape" and v in ("square", "circle"):
++            self.pstyle_dropdown.value = "Circles" if v == "circle" else "Squares"
++        elif op == "fov" and v is not None:
++            fov = float(np.deg2rad(max(8.0, min(130.0, float(v)))))
++            for cl in self.server.get_clients().values():
++                cl.camera.fov = fov
++        elif op == "bg" and v in ("dark", "light"):
++            threading.Thread(target=self._set_viewport_bg, args=(str(v),),
++                             daemon=True).start()
++
++    # ---- overlay engine helpers -------------------------------------------
++
++    _SNAP_DIRS = {
++        "front": ((0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
++        "back": ((0.0, 0.0, -1.0), (0.0, -1.0, 0.0)),
++        "left": ((-1.0, 0.0, 0.0), (0.0, -1.0, 0.0)),
++        "right": ((1.0, 0.0, 0.0), (0.0, -1.0, 0.0)),
++        "top": ((0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
++        "bottom": ((0.0, 1.0, 0.0), (0.0, 0.0, -1.0)),
++    }
++
++    def _snap_view(self, name: str):
++        self._orbit_resume_at = time.time() + 3.0
++        if name in ("home", "threequarters"):
++            self._hero_view(smooth=True)
++        elif name == "first":
++            self._move_to_camera(0, smooth=True)
++        elif name == "center":
++            center = self._scene_center
++            for cl in self.server.get_clients().values():
++                cl.camera.look_at = tuple(np.asarray(center, dtype=float).tolist())
++        elif name in self._SNAP_DIRS:
++            d, up = self._SNAP_DIRS[name]
++            self._reset_view_to_direction(np.array(d), up=np.array(up))
++
++    def _orbit_camera_by(self, yaw_deg: float, pitch_deg: float):
++        """Free camera orbit around the scene center (drives the overlay gizmo drag)."""
++        c = np.asarray(self._scene_center, dtype=float)
++        self._orbit_resume_at = time.time() + 2.5
++        ya = np.deg2rad(float(yaw_deg))
++        pa = np.deg2rad(float(pitch_deg))
++        cy, sy = np.cos(ya), np.sin(ya)
++        Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
++        for cl in self.server.get_clients().values():
++            p = np.asarray(cl.camera.position, dtype=float) - c
++            p = Ry @ p
++            # pitch about the camera-right axis, clamped away from the poles
++            R_c2w = tf.SO3(np.asarray(cl.camera.wxyz, dtype=float)).as_matrix()
++            right = R_c2w[:, 0]
++            right = right / (np.linalg.norm(right) + 1e-12)
++            K = np.array([[0, -right[2], right[1]],
++                          [right[2], 0, -right[0]],
++                          [-right[1], right[0], 0]])
++            Rp = np.eye(3) + np.sin(pa) * K + (1 - np.cos(pa)) * (K @ K)
++            p2 = Rp @ p
++            vertical = abs(float(p2 @ np.array([0.0, 1.0, 0.0])) / (np.linalg.norm(p2) + 1e-12))
++            if vertical < 0.985:
++                p = p2
++            cl.camera.position = tuple((c + p).tolist())
++            cl.camera.look_at = tuple(c.tolist())
++
++    # Fewer anchors = silkier glide; more anchors = truer to the walked route.
++    # 14 with a light pre-smooth is the tuned middle; bump up if corners get cut.
++    DRONE_ANCHORS = 14
++
++    def _drone_path(self):
++        """Reduced anchor set of the walked camera path (spline control points).
++
++        Like simplifying a vector path in Illustrator: pre-smooth lightly to kill
++        per-frame wobble, then keep only DRONE_ANCHORS anchors. The orbit engine
++        evaluates a Catmull-Rom spline THROUGH these anchors, so the flight is a
++        continuous curve rather than 240 linear segments (the old jitter source).
++        """
++        cached = getattr(self, "_drone_anchor_pts", None)
++        if cached is not None:
++            return cached
++        ts = np.array([np.asarray(t, dtype=float) for t in self.cam_dict.get("t", [])])
++        if len(ts) < 2:
++            self._drone_anchor_pts = None
++            return None
++        m = 240
++        idx = np.linspace(0, len(ts) - 1, m)
++        path = np.stack([np.interp(idx, np.arange(len(ts)), ts[:, k]) for k in range(3)], 1)
++        w = max(9, (m // 8) | 1)
++        kern = np.ones(w) / w
++        padded = np.pad(path, ((w // 2, w // 2), (0, 0)), mode="edge")
++        path = np.stack([np.convolve(padded[:, k], kern, "valid") for k in range(3)], 1)[:m]
++        k = max(4, int(self.DRONE_ANCHORS))
++        anchors = path[np.linspace(0, m - 1, k).astype(int)]
++        # Lift slightly and ease outward from the scene center for a drone feel.
++        c = np.asarray(self._scene_center, dtype=float)
++        anchors = c + (anchors - c) * 1.15
++        anchors[:, 1] -= 0.10 * float(self._scene_scale)  # up is -Y
++        self._drone_anchor_pts = anchors
++        return anchors
++
++    # ---- Multi mode: a cycling library of cinematic camera moves --------------
++
++    _MULTI_MOVES = ("arc", "helix", "boomerang", "crane_up", "flyover",
++                    "dolly_zoom", "crane_down", "dolly_x", "dolly_z")
++
++    def _sph(self, az: float, el: float, r: float) -> np.ndarray:
++        """Spherical placement around the scene center (up is -Y)."""
++        c = np.asarray(self._scene_center, dtype=float)
++        return c + np.array([r * np.cos(el) * np.cos(az),
++                             -r * np.sin(el),
++                             r * np.cos(el) * np.sin(az)])
++
++    def _multi_pose(self, name: str, u: float, az0: float):
++        """(position, look_at, fov_deg or None) for move `name` at progress u."""
++        c = np.asarray(self._scene_center, dtype=float)
++        s = float(self._scene_scale)
++        e = u * u * (3 - 2 * u)  # eased progress
++        two_pi = 2 * np.pi
++        if name == "arc":
++            pos = self._sph(az0 + e * np.deg2rad(150), 0.34, 1.9 * s)
++        elif name == "helix":
++            pos = self._sph(az0 + e * two_pi, 0.10 + 0.65 * e, (1.95 - 0.5 * e) * s)
++        elif name == "boomerang":
++            r = (2.5 - 1.45 * np.sin(np.pi * e)) * s
++            pos = self._sph(az0 + 0.25 * np.sin(np.pi * e), 0.30, r)
++        elif name == "crane_up":
++            pos = self._sph(az0, 0.06 + 1.05 * e, (2.0 - 0.45 * e) * s)
++        elif name == "crane_down":
++            pos = self._sph(az0, 1.11 - 1.05 * e, (1.55 + 0.45 * e) * s)
++        elif name == "flyover":
++            th = 0.15 + e * (np.pi - 0.3)
++            a = np.array([np.cos(az0), 0.0, np.sin(az0)])
++            pos = c + 1.8 * s * (np.cos(th) * a + np.sin(th) * np.array([0.0, -1.0, 0.0]))
++        elif name == "dolly_zoom":
++            pos = self._sph(az0, 0.26, (2.6 - 1.5 * e) * s)
++            return pos, c, 52.0 + 46.0 * e   # widen while closing in (vertigo)
++        elif name == "dolly_x":
++            pos = c + np.array([(2.4 - 1.3 * e) * s, -0.35 * s, 0.15 * s])
++        else:  # dolly_z
++            pos = c + np.array([0.15 * s, -0.35 * s, (2.4 - 1.3 * e) * s])
++        return pos, c, None
++
++    def _multi_tick(self):
++        """Advance the Multi cinematic cycle by one 30 Hz tick."""
++        st = getattr(self, "_multi", None)
++        if st is None:
++            rng = np.random.default_rng()
++            order = list(self._MULTI_MOVES)
++            rng.shuffle(order)
++            st = self._multi = {"order": order, "idx": 0, "u": 0.0, "rng": rng,
++                                "az0": float(rng.uniform(0, 2 * np.pi)),
++                                "entry_pos": None, "entry_fov": None}
++        # Same speed controller as Circle/Path: default speed 9 gives ~10 s per move.
++        st["u"] += float(self.orbit_speed.value) / (30.0 * 90.0)
++        if st["u"] >= 1.0:
++            # Restore FOV if the finished move drove it (dolly zoom).
++            if st["entry_fov"] is not None:
++                for cl in self.server.get_clients().values():
++                    cl.camera.fov = st["entry_fov"]
++            st["u"] = 0.0
++            st["idx"] += 1
++            st["entry_pos"] = None
++            st["entry_fov"] = None
++            st["az0"] = float(st["rng"].uniform(0, 2 * np.pi))
++            if st["idx"] >= len(st["order"]):
++                st["idx"] = 0
++                st["rng"].shuffle(st["order"])
++            return
++        clients = list(self.server.get_clients().values())
++        if not clients:
++            return
++        name = st["order"][st["idx"]]
++        pos, look, fov_deg = self._multi_pose(name, st["u"], st["az0"])
++        if st["entry_pos"] is None:
++            st["entry_pos"] = np.asarray(clients[0].camera.position, dtype=float)
++            st["entry_fov"] = float(clients[0].camera.fov) if fov_deg is not None else None
++        # Blend the first 15 percent from wherever the camera currently is, so
++        # each movement transitions into the next instead of jumping.
++        b = min(st["u"] / 0.15, 1.0)
++        b = b * b * (3 - 2 * b)
++        pos = st["entry_pos"] * (1 - b) + pos * b
++        for cl in clients:
++            hist = self._orbit_last_set.setdefault(cl.client_id, [])
++            hist.append(np.asarray(pos, dtype=float))
++            del hist[:-3]
++            cl.camera.up_direction = (0.0, -1.0, 0.0)
++            cl.camera.position = tuple(pos.tolist())
++            cl.camera.look_at = tuple(np.asarray(look, dtype=float).tolist())
++            if fov_deg is not None:
++                cl.camera.fov = float(np.deg2rad(fov_deg))
++
++    def _set_cam_display(self, mode: str):
++        """Camera markers: 'icons' (frustums), 'line' (one smooth path), 'off'."""
++        self._cam_display = mode
++        line = getattr(self, "_cam_path_handle", None)
++        if mode == "line" and line is None:
++            try:
++                pts = np.array([np.asarray(t, dtype=float)
++                                for t in self.cam_dict.get("t", [])])
++                if len(pts) >= 2:
++                    line = self.server.scene.add_spline_catmull_rom(
++                        "/cam_path", points=pts, curve_type="centripetal",
++                        line_width=3.0, color=(80, 150, 255))
++                    self._cam_path_handle = line
++            except Exception as e:
++                print(f"[overlay] camera path line failed: {e!r}")
++        if line is not None:
++            line.visible = (mode == "line")
++        self.show_camera_checkbox.value = (mode == "icons")
++
++    @staticmethod
++    def _spline_eval(P: np.ndarray, t: float) -> np.ndarray:
++        """Catmull-Rom evaluation through control points P at t in [0, 1]."""
++        n = len(P)
++        if n == 1:
++            return P[0]
++        t = min(max(float(t), 0.0), 1.0) * (n - 1)
++        i = min(int(t), n - 2)
++        u = t - i
++        p0, p1, p2, p3 = P[max(i - 1, 0)], P[i], P[i + 1], P[min(i + 2, n - 1)]
++        return 0.5 * ((2 * p1) + (-p0 + p2) * u
++                      + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u
++                      + (-p0 + 3 * p1 - 3 * p2 + p3) * u * u * u)
++
++    def _shot_to_downloads(self):
++        """Capture the current view and save it straight to ~/Downloads."""
++        try:
++            clients = list(self.server.get_clients().values())
++            if not clients:
++                self._set_toast("No viewer connected")
++                return
++            cam = clients[0].camera
++            h = int(min(1600, max(720, cam.image_height or 1080)))
++            w = int(h * (cam.image_width or 1920) / max(1, cam.image_height or 1080))
++            render = cam.get_render(height=h, width=w)
++            if render is None:
++                self._set_toast("Screenshot failed")
++                return
++            img = np.asarray(render)[:, :, :3]
++            stamp = time.strftime("%H%M%S")
++            out = os.path.expanduser(f"~/Downloads/lingbot-scene-{stamp}.png")
++            cv2.imwrite(out, cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
++            self._set_toast(f"Saved {os.path.basename(out)} to Downloads")
++            print(f"[overlay] screenshot -> {out}")
++        except Exception as e:
++            self._set_toast("Screenshot failed")
++            print(f"[overlay] screenshot error: {e!r}")
++
++    def _glb_to_downloads(self):
++        """Run the existing GLB export with output pointed at ~/Downloads."""
++        try:
++            stamp = time.strftime("%H%M%S")
++            out = os.path.expanduser(f"~/Downloads/lingbot-scene-{stamp}.glb")
++            self.glb_output_path.value = out
++            self._set_toast("Exporting GLB...")
++            self._export_glb()
++            self._set_toast(f"Saved {os.path.basename(out)} to Downloads")
++        except Exception as e:
++            self._set_toast("GLB export failed")
++            print(f"[overlay] glb export error: {e!r}")
++
++    def _splat_to_downloads(self):
++        """Run the existing splat export with output pointed at ~/Downloads."""
++        try:
++            stamp = time.strftime("%H%M%S")
++            self.ply_output_path.value = os.path.expanduser(
++                f"~/Downloads/lingbot-scene-{stamp}.ply")
++            self._set_toast("Exporting splat...")
++            self._export_ply(as_splat=True)  # writes ..._splat.ply
++            self._set_toast(f"Saved lingbot-scene-{stamp}_splat.ply to Downloads")
++        except Exception as e:
++            self._set_toast("Splat export failed")
++            print(f"[overlay] splat export error: {e!r}")
++
++    def frame_jpeg(self, idx: int) -> bytes | None:
++        """JPEG bytes of the extracted source frame `idx`, for the timeline
++        scrubbing thumbnail. Reuses the exact images the Video Display preview
++        shows (self.original_images); encoded lazily and cached."""
++        imgs = getattr(self, "original_images", None)
++        if not imgs or not (0 <= idx < len(imgs)):
++            return None
++        cache = getattr(self, "_frame_jpeg_cache", None)
++        if cache is None:
++            cache = self._frame_jpeg_cache = {}
++        if idx in cache:
++            return cache[idx]
++        img = np.asarray(imgs[idx])
++        if img.dtype != np.uint8:
++            img = (np.clip(img, 0.0, 1.0) * 255).astype(np.uint8)
++        h, w = img.shape[:2]
++        tw = 220
++        th = max(1, int(h * tw / max(1, w)))
++        small = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
++        ok, buf = cv2.imencode(".jpg", cv2.cvtColor(small, cv2.COLOR_RGB2BGR),
++                               [int(cv2.IMWRITE_JPEG_QUALITY), 82])
++        if not ok:
++            return None
++        cache[idx] = buf.tobytes()
++        return cache[idx]
++
++    def _set_viewport_bg(self, mode: str):
++        """Match the viewport background to the user's color scheme.
++
++        Uses viser's THEME (canvas clear color) rather than a background image:
++        the image layer occluded the scene in light mode (it composited in front
++        of the point data), while the theme background is guaranteed to render
++        behind all geometry. The radial vignette falloff itself is a transparent
++        CSS overlay in the client, so it can never hide the scene either.
++        """
++        try:
++            self.server.gui.configure_theme(
++                titlebar_content=None,
++                control_layout="collapsible",
++                dark_mode=(mode == "dark"),
++            )
++        except Exception as e:
++            print(f"[overlay] theme set failed: {e!r}")
++
+     def run(self, background_mode: bool = False):
+         """Run the viewer."""
+         self.animate()
