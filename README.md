@@ -1,5 +1,9 @@
 # Lingbot-Desktop (Mac)
 
+> **Asteria Research and Technology (A.R.T.) home of this project.** Developed with
+> A.R.T. This repository mirrors the author's personal repository at
+> <https://github.com/donalleniii/lingbot-desktop-mac>; the two point at each other.
+
 A minimal, Mac-native desktop front end and custom 3D viewer for
 [Lingbot-Map](https://github.com/Robbyant/lingbot-map)'s streaming 3D
 reconstruction. Drag a video into the window and, a few minutes later, explore a
